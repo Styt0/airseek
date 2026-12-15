@@ -23,12 +23,12 @@ const SEEK_STEP_HZ: u32 = 700_000;
 const LISTEN_CENTER_BIN: usize = 768;
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(15);
 const SWEEP_FLUSH_BYTES: usize = 65_536;
-/// Max 16 ms frames to wait during Voice Verify (`CHK`) before rejecting a chirp/dead carrier (~512 ms).
-const VERIFY_MAX_FRAMES: u32 = 32;
+/// Max 16 ms frames to wait during Voice Verify (`CHK`) before rejecting (~900 ms).
+const VERIFY_MAX_FRAMES: u32 = 56;
 /// Voice-positive 16 ms frames required to confirm human speech.
-const VERIFY_REQUIRED_HITS: u32 = 3;
+const VERIFY_REQUIRED_HITS: u32 = 2;
 /// Cooldown after rejecting a non-voice chirp/carrier so Monitor doesn't immediately re-lock it.
-const REJECT_COOLDOWN: Duration = Duration::from_secs(15);
+const REJECT_COOLDOWN: Duration = Duration::from_secs(20);
 
 pub struct SharedZones {
     pub db: FreqDb,
@@ -327,6 +327,7 @@ struct WorkerState {
     auto_skip_const: bool,
     voice_filter: bool,
     hop_cursor: usize,
+    discovery_cursor: u32,
     last_discovery: Instant,
     last_save: Instant,
     listening_monitor_rx: bool,
@@ -338,9 +339,8 @@ struct WorkerState {
     verify_return_seek_dir: Option<i32>,
     voice_active: bool,
 
-    // Cooldown map & repeat-reject counter to suppress persistent chirps/birdies.
+    // Cooldown map to temporarily suppress noise/chirp bursts without permanently skipping.
     cooldowns: HashMap<u32, Instant>,
-    reject_counts: HashMap<u32, u8>,
 
     seek_dir: Option<i32>,
     auto_scan: bool,
@@ -498,6 +498,7 @@ impl WorkerState {
                 self.modulation = modulation;
                 demod.set_modulation(modulation);
                 self.hop_cursor = 0;
+                self.discovery_cursor = 0;
                 self.last_discovery = Instant::now() - DISCOVERY_INTERVAL;
                 self.listening_monitor_rx = false;
                 self.verifying = false;
@@ -506,7 +507,6 @@ impl WorkerState {
                 self.squelch_open = false;
                 self.last_signal = None;
                 self.cooldowns.clear();
-                self.reject_counts.clear();
                 self.noise_ema = -85.0;
                 self.needs_retune = true;
                 self.status_line = format!("Band: {} ({})", b.name, modulation.label());
@@ -596,12 +596,12 @@ impl WorkerState {
             }
             EngineCmd::ZoneChanged => {
                 self.hop_cursor = 0;
+                self.discovery_cursor = 0;
                 self.last_discovery = Instant::now() - DISCOVERY_INTERVAL;
                 self.listening_monitor_rx = false;
                 self.verifying = false;
                 self.squelch_open = false;
                 self.cooldowns.clear();
-                self.reject_counts.clear();
             }
             EngineCmd::Reconnect(kind) => {
                 self.source_kind = kind;
@@ -700,6 +700,7 @@ fn worker_main(
         auto_skip_const: cfg.auto_skip_const,
         voice_filter: cfg.voice_filter,
         hop_cursor: 0,
+        discovery_cursor: 0,
         last_discovery: Instant::now() - DISCOVERY_INTERVAL,
         last_save: Instant::now(),
         listening_monitor_rx: false,
@@ -709,7 +710,6 @@ fn worker_main(
         verify_return_seek_dir: None,
         voice_active: false,
         cooldowns: HashMap::new(),
-        reject_counts: HashMap::new(),
         seek_dir: None,
         auto_scan: false,
         noise_ema: -75.0,
@@ -887,7 +887,6 @@ fn worker_main(
                 st.verifying = false;
                 st.squelch_open = true;
                 st.last_signal = Some(Instant::now());
-                st.reject_counts.remove(&st.freq_hz);
                 st.mode = RunMode::RxActive;
                 let band_id = st.band().id;
                 let m = st.modulation;
@@ -898,28 +897,14 @@ fn worker_main(
                 st.status_line = format!("Voice RX {} MHz", format_freq_mhz(st.freq_hz));
                 st.publish(&shared, &zones);
             } else if st.verify_frames >= VERIFY_MAX_FRAMES {
-                // Timed out (~512 ms) with no human voice -> chirp, birdie, or static hiss!
+                // Timed out with no human voice -> chirp, birdie, or static hiss!
+                // Use a temporary cooldown (never permanently auto-skip a real ATC channel).
                 let rejected_f = st.freq_hz;
                 st.verifying = false;
                 st.squelch_open = false;
                 st.listening_monitor_rx = false;
                 st.cooldowns.insert(rejected_f, Instant::now());
-                let cnt = st.reject_counts.entry(rejected_f).or_insert(0);
-                *cnt = cnt.saturating_add(1);
-                if *cnt >= 3 {
-                    // Persistent chirp/birdie on this channel: auto-skip in Zone!
-                    let band_id = st.band().id;
-                    let m = st.modulation;
-                    if let Ok(mut z) = zones.lock() {
-                        let db = z.db.clone();
-                        z.active
-                            .set_skip(band_id, rejected_f, SkipState::Skipped, &db, m);
-                        z.save_active();
-                    }
-                    st.status_line = format!("Skipped chirp {}", format_freq_mhz(rejected_f));
-                } else {
-                    st.status_line = format!("Ignored noise {}", format_freq_mhz(rejected_f));
-                }
+                st.status_line = format!("Ignored chirp/noise {}", format_freq_mhz(rejected_f));
                 if let Some(dir) = st.verify_return_seek_dir.take()
                     && !st.monitoring
                 {
@@ -928,11 +913,29 @@ fn worker_main(
                 st.publish(&shared, &zones);
                 continue;
             } else {
-                // Still inside CHK window: keep audio silent and update spectrum every 4 frames.
-                if st.verify_frames % 4 == 1 {
+                // Still inside CHK window: check RF carrier every 4 frames — abort immediately if chirp vanished!
+                if st.verify_frames % 4 == 0 {
                     let (db, floor) = compute_avg_fft(&fft, &iq_buf[0..FFT_SIZE * 4], 2);
                     st.noise_ema = floor;
+                    let peak = channel_carrier_db(&db, LISTEN_CENTER_BIN, st.channel_half_khz());
+                    st.snr_db = (peak - floor).max(-5.0);
                     fill_mini_spectrum(&db, LISTEN_CENTER_BIN, floor, &mut st.spectrum);
+                    if st.verify_frames >= 8 && st.snr_db < (st.squelch_db as f32 - 3.0) {
+                        // Brief impulse/chirp already gone -> bail out instantly (~128 ms)!
+                        let rejected_f = st.freq_hz;
+                        st.verifying = false;
+                        st.squelch_open = false;
+                        st.listening_monitor_rx = false;
+                        st.cooldowns.insert(rejected_f, Instant::now());
+                        st.status_line = format!("Chirp gone {}", format_freq_mhz(rejected_f));
+                        if let Some(dir) = st.verify_return_seek_dir.take()
+                            && !st.monitoring
+                        {
+                            st.seek_dir = Some(dir);
+                        }
+                        st.publish(&shared, &zones);
+                        continue;
+                    }
                     st.publish(&shared, &zones);
                 }
                 continue;
@@ -1182,9 +1185,39 @@ fn run_discovery_sweep(
     let mut fft_buf_a = vec![0u8; FFT_SIZE * 2 * 4];
     let mut fft_buf_b = vec![0u8; FFT_SIZE * 2 * 4];
     let mut all_hits: Vec<(u32, f32)> = Vec::new();
+    let band_id = band.id;
+    let m = st.modulation;
 
-    let mut win_start = sweep_start;
-    while win_start <= sweep_end {
+    // Build the list of window starts across [sweep_start, sweep_end].
+    let mut win_starts: Vec<u32> = Vec::new();
+    if sweep_end.saturating_sub(sweep_start) <= SEEK_HALF_HZ * 2 {
+        win_starts.push(sweep_start);
+    } else {
+        let mut ws = sweep_start;
+        while ws <= sweep_end {
+            win_starts.push(ws);
+            let next = ws.saturating_add(SEEK_STEP_HZ);
+            if next <= ws {
+                break;
+            }
+            ws = next;
+        }
+    }
+
+    let num_wins = win_starts.len().max(1);
+    let start_idx = if lock_on_active && st.discovery_cursor >= sweep_start && st.discovery_cursor <= sweep_end {
+        win_starts
+            .iter()
+            .position(|&w| w >= st.discovery_cursor)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    for offset in 0..num_wins {
+        let w_idx = (start_idx + offset) % num_wins;
+        let win_start = win_starts[w_idx];
+
         while let Ok(cmd) = rx.try_recv() {
             st.apply_cmd(cmd, sdr, demod, zones);
             if st.stop || !st.monitoring || st.needs_reconnect {
@@ -1263,6 +1296,38 @@ fn run_discovery_sweep(
             }
             f = next;
         }
+
+        // In Learn+Hop mode, lock onto the strongest valid peak in THIS window immediately (~100 ms)
+        // instead of waiting 3 seconds for the whole band to finish (short ATC calls would be over!).
+        if lock_on_active && !win_hits.is_empty() {
+            let mut win_best: Option<(u32, f32)> = None;
+            if let Ok(mut z) = zones.lock() {
+                if !st.vad_active() {
+                    let db = z.db.clone();
+                    z.active.record_sweep(band_id, &win_hits, &db, m);
+                    z.save_active();
+                }
+                for &(hf, snr) in &win_hits {
+                    if st.is_in_cooldown(hf) {
+                        continue;
+                    }
+                    let skipped = z
+                        .active
+                        .get_channel(band_id, hf)
+                        .map(|c| c.is_effectively_skipped(st.auto_skip_const))
+                        .unwrap_or(false);
+                    if !skipped && win_best.is_none_or(|(_, s)| snr > s) {
+                        win_best = Some((hf, snr));
+                    }
+                }
+            }
+            if let Some((hf, snr)) = win_best {
+                let next_idx = (w_idx + 1) % num_wins;
+                st.discovery_cursor = win_starts[next_idx];
+                return MonitorStep::Candidate(hf, snr);
+            }
+        }
+
         all_hits.extend(win_hits);
 
         st.status_line = format!(
@@ -1271,24 +1336,10 @@ fn run_discovery_sweep(
             all_hits.len()
         );
         st.publish(shared, zones);
-
-        if sweep_end.saturating_sub(sweep_start) <= SEEK_HALF_HZ * 2 {
-            break;
-        }
-        let next = win_start.saturating_add(SEEK_STEP_HZ);
-        if next <= win_start {
-            break;
-        }
-        win_start = next;
     }
 
-    let band_id = band.id;
-    let m = st.modulation;
-    let mut best_candidate: Option<(u32, f32)> = None;
-
+    st.discovery_cursor = sweep_start;
     if let Ok(mut z) = zones.lock() {
-        // When Voice Filter is ON during Learn+Hop, do NOT pollute the Zone table with
-        // unverified RF chirps/birdies — only log channels after Voice Verify confirms speech!
         // In Silent Map or when Voice Filter is OFF, record all sweep peaks directly.
         if !st.vad_active() || !lock_on_active {
             let db = z.db.clone();
@@ -1297,26 +1348,6 @@ fn run_discovery_sweep(
         } else {
             z.active.total_sweeps = z.active.total_sweeps.saturating_add(1);
         }
-
-        if lock_on_active {
-            for &(f, snr) in &all_hits {
-                if st.is_in_cooldown(f) {
-                    continue;
-                }
-                let skipped = z
-                    .active
-                    .get_channel(band_id, f)
-                    .map(|c| c.is_effectively_skipped(st.auto_skip_const))
-                    .unwrap_or(false);
-                if !skipped && best_candidate.is_none_or(|(_, s)| snr > s) {
-                    best_candidate = Some((f, snr));
-                }
-            }
-        }
-    }
-
-    if let Some((f, snr)) = best_candidate {
-        return MonitorStep::Candidate(f, snr);
     }
 
     MonitorStep::Continue

@@ -59,12 +59,10 @@ pub struct DemodFrame {
 
 /// Lightweight 16 kHz speech vs noise/chirp/dead-carrier detector.
 struct VoiceDetector {
-    // 2-stage LPF (~2.4 kHz) for voice band (300–2400 Hz)
-    v_lp1: f32,
-    v_lp2: f32,
-    // 1-pole HPF (~3.8 kHz) for hiss / high-chirp band (3.8–7.5 kHz)
+    // 1-pole LPF (~3.0 kHz) for voice band (300–2800 Hz)
+    v_lp: f32,
+    // First-difference state for high-band hiss/chirp energy (4–8 kHz)
     h_prev_x: f32,
-    h_prev_y: f32,
     // Zero-crossing tracker on voice band
     prev_v: f32,
     // Rolling 16-frame (~256 ms) voice RMS history for syllabic dynamics check
@@ -79,10 +77,8 @@ struct VoiceDetector {
 impl VoiceDetector {
     fn new() -> Self {
         Self {
-            v_lp1: 0.0,
-            v_lp2: 0.0,
+            v_lp: 0.0,
             h_prev_x: 0.0,
-            h_prev_y: 0.0,
             prev_v: 0.0,
             rms_hist: [0.0; 16],
             hist_pos: 0,
@@ -93,10 +89,8 @@ impl VoiceDetector {
     }
 
     fn reset(&mut self) {
-        self.v_lp1 = 0.0;
-        self.v_lp2 = 0.0;
+        self.v_lp = 0.0;
         self.h_prev_x = 0.0;
-        self.h_prev_y = 0.0;
         self.prev_v = 0.0;
         self.rms_hist.fill(0.0);
         self.hist_pos = 0;
@@ -113,23 +107,20 @@ impl VoiceDetector {
             return (false, 0.0);
         }
 
-        // Voice band 2-pole LPF @ ~2.4 kHz (at 16 kHz)
-        const V_ALPHA: f32 = 0.49;
-        // High-pass @ ~3.8 kHz: y[n] = a * (y[n-1] + x[n] - x[n-1])
-        const H_ALPHA: f32 = 0.36;
+        // Voice band 1-pole LPF @ ~3.0 kHz (at 16 kHz): preserves 300–2600 Hz speech formants
+        const V_ALPHA: f32 = 0.65;
 
         let mut v_sq = 0.0f32;
         let mut h_sq = 0.0f32;
         let mut zc = 0u32;
 
         for &x in raw_samples {
-            self.v_lp1 += V_ALPHA * (x - self.v_lp1);
-            self.v_lp2 += V_ALPHA * (self.v_lp1 - self.v_lp2);
-            let v = self.v_lp2;
+            self.v_lp += V_ALPHA * (x - self.v_lp);
+            let v = self.v_lp;
 
-            let h = H_ALPHA * (self.h_prev_y + x - self.h_prev_x);
+            // First-difference high-band (4–8 kHz) cleanly separated from voice formants
+            let h = 0.5 * (x - self.h_prev_x);
             self.h_prev_x = x;
-            self.h_prev_y = h;
 
             v_sq += v * v;
             h_sq += h * h;
@@ -164,24 +155,25 @@ impl VoiceDetector {
         // 1. Modulation level check: reject dead unmodulated carriers / tiny idle floor.
         let level_ok = match am_carrier_env {
             Some(env) => {
-                // AM modulation depth RMS: real aviation speech is ~0.07..0.40;
-                // dead carrier / USB birdie is < 0.03.
-                env > 1e-4 && (v_rms / env) >= 0.055
+                // AM modulation depth RMS: real aviation speech (even distant aircraft) is ~0.04..0.40;
+                // dead carrier / USB birdie is < 0.02.
+                env > 1e-4 && (v_rms / env) >= 0.035
             }
             None => {
-                // NFM discriminator output RMS: dead carrier is < 0.008; speech is 0.025..0.25.
-                v_rms >= 0.018
+                // NFM discriminator output RMS: dead carrier is < 0.008; speech is 0.015..0.25.
+                v_rms >= 0.012
             }
         };
 
-        // 2. Voice-to-Hiss Ratio check: rejects white noise/hiss (~0.7..1.3) and >3.5 kHz chirps.
-        let vhr_ok = vhr >= 1.9;
+        // 2. Voice-to-Hiss Ratio check: white hiss is ~0.92, 4.5 kHz chirps are ~0.45,
+        //    real noisy speech is ~1.7..6.0.
+        let vhr_ok = vhr >= 1.45;
 
         // 3. Human speech ZCR band: rejects 50/100 Hz mains hum and high-pitched digital whines.
-        let zcr_ok = (200.0..=2600.0).contains(&zcr_hz);
+        let zcr_ok = (150.0..=3200.0).contains(&zcr_hz);
 
         // 4. Syllabic dynamics check (requires >= 8 frames = 128 ms of steady history):
-        //    Pure steady tones / continuous birdies have flat RMS (max/min < 1.22);
+        //    Pure steady tones / continuous birdies have flat RMS (max/min < 1.12);
         //    human speech fluctuates clearly between syllables and consonants.
         let dynamics_ok = if self.hist_len >= 8 {
             let slice = &self.rms_hist[..self.hist_len];
@@ -195,7 +187,7 @@ impl VoiceDetector {
                     mx = val;
                 }
             }
-            mx > mn * 1.22
+            mx > mn * 1.12
         } else {
             false
         };
@@ -683,5 +675,17 @@ mod tests {
         };
         assert!(run_vad_on_audio(speech, Some(0.5)), "must accept AM human speech");
         assert!(run_vad_on_audio(speech, None), "must accept NFM human speech");
+
+        // 6. Weak, noisy distant AM pilot transmission (~+10 dB SNR, higher formants) -> ACCEPT
+        let noisy_speech = |n: usize| {
+            let t = n as f32 / 16000.0;
+            let syll = (0.35 + 0.65 * (2.0 * PI * 3.5 * t).sin().abs()).powi(2);
+            let formants = 0.5 * (2.0 * PI * 680.0 * t).sin() + 0.5 * (2.0 * PI * 1850.0 * t).sin();
+            0.12 * syll * formants + noise[n] * 0.22
+        };
+        assert!(
+            run_vad_on_audio(noisy_speech, Some(0.5)),
+            "must accept weak noisy AM pilot speech"
+        );
     }
 }
