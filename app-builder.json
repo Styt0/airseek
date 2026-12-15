@@ -1,6 +1,6 @@
 {
   "package_name": "airseek",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "app_name": "AirSeek",
   "bin_name": "airseek",
   "description": "All-band self-learning SDR scanner (AM/NFM/WFM) with Voice Detection, Zones, and fast FFT seek.",

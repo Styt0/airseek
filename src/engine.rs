@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const SPECTRUM_BARS: usize = 64;
+pub const ANALYZER_BINS: usize = 96;
 
 const SEEK_HALF_HZ: u32 = 380_000;
 const SEEK_STEP_HZ: u32 = 700_000;
@@ -142,6 +143,7 @@ pub enum RunMode {
     SeekingDown,
     Monitoring,
     Mapping,
+    Analyzer,
     NoDevice,
     Paused,
 }
@@ -177,6 +179,12 @@ pub struct Telemetry {
     pub skip_count: usize,
     pub total_sweeps: u32,
     pub spectrum: [u8; SPECTRUM_BARS],
+    pub ctcss_hz: Option<f32>,
+    pub band_spec_db: [f32; ANALYZER_BINS],
+    pub band_max_db: [f32; ANALYZER_BINS],
+    pub band_peak_bin: usize,
+    pub band_noise_db: f32,
+    pub band_sweep_seq: u32,
     pub status_line: String,
 }
 
@@ -213,6 +221,12 @@ impl Telemetry {
             skip_count: 0,
             total_sweeps: 0,
             spectrum: [0; SPECTRUM_BARS],
+            ctcss_hz: None,
+            band_spec_db: [-95.0; ANALYZER_BINS],
+            band_max_db: [-95.0; ANALYZER_BINS],
+            band_peak_bin: ANALYZER_BINS / 2,
+            band_noise_db: -95.0,
+            band_sweep_seq: 0,
             status_line: "Starting SDR…".into(),
         }
     }
@@ -256,6 +270,8 @@ pub enum EngineCmd {
     SetHang(u32),
     SkipCurrent,
     ZoneChanged,
+    SetAnalyzer(bool),
+    ResetMaxHold,
     Reconnect(SourceKind),
     Stop,
 }
@@ -349,6 +365,13 @@ struct WorkerState {
     last_signal: Option<Instant>,
     tuner_name: String,
     spectrum: [u8; SPECTRUM_BARS],
+    ctcss_hz: Option<f32>,
+    analyzer_mode: bool,
+    band_spec_db: [f32; ANALYZER_BINS],
+    band_max_db: [f32; ANALYZER_BINS],
+    band_peak_bin: usize,
+    band_noise_db: f32,
+    band_sweep_seq: u32,
     rssi_db: f32,
     snr_db: f32,
     status_line: String,
@@ -603,6 +626,25 @@ impl WorkerState {
                 self.squelch_open = false;
                 self.cooldowns.clear();
             }
+            EngineCmd::SetAnalyzer(on) => {
+                self.analyzer_mode = on;
+                self.verifying = false;
+                self.squelch_open = false;
+                self.listening_monitor_rx = false;
+                if on {
+                    self.mode = RunMode::Analyzer;
+                    self.band_max_db = [-95.0; ANALYZER_BINS];
+                    self.band_spec_db = [-95.0; ANALYZER_BINS];
+                    self.status_line = format!("Spectrum {}", self.band().name);
+                } else {
+                    self.needs_retune = true;
+                    self.mode = RunMode::Holding;
+                    self.status_line = "Holding channel".into();
+                }
+            }
+            EngineCmd::ResetMaxHold => {
+                self.band_max_db = self.band_spec_db;
+            }
             EngineCmd::Reconnect(kind) => {
                 self.source_kind = kind;
                 self.needs_reconnect = true;
@@ -672,6 +714,12 @@ impl WorkerState {
             g.skip_count = skip_count;
             g.total_sweeps = total_sweeps;
             g.spectrum = self.spectrum;
+            g.ctcss_hz = self.ctcss_hz;
+            g.band_spec_db = self.band_spec_db;
+            g.band_max_db = self.band_max_db;
+            g.band_peak_bin = self.band_peak_bin;
+            g.band_noise_db = self.band_noise_db;
+            g.band_sweep_seq = self.band_sweep_seq;
             g.status_line.clone_from(&self.status_line);
         }
     }
@@ -717,6 +765,13 @@ fn worker_main(
         last_signal: None,
         tuner_name: String::new(),
         spectrum: [0; SPECTRUM_BARS],
+        ctcss_hz: None,
+        analyzer_mode: false,
+        band_spec_db: [-95.0; ANALYZER_BINS],
+        band_max_db: [-95.0; ANALYZER_BINS],
+        band_peak_bin: ANALYZER_BINS / 2,
+        band_noise_db: -95.0,
+        band_sweep_seq: 0,
         rssi_db: -85.0,
         snr_db: 0.0,
         status_line: "Connecting SDR…".into(),
@@ -776,6 +831,11 @@ fn worker_main(
                     continue;
                 }
             }
+        }
+
+        if st.analyzer_mode {
+            run_analyzer_sweep(&mut st, &mut sdr, &mut demod, &fft, &rx, &shared, &zones);
+            continue;
         }
 
         if st.monitoring && !st.listening_monitor_rx && !st.verifying {
@@ -870,10 +930,15 @@ fn worker_main(
             continue;
         }
 
-        // Demodulate + run Voice Activity Detector on every 16 ms block!
+        // Demodulate + run Voice Activity Detector + live CTCSS on every 16 ms block!
         pcm_buf.clear();
         let dframe = demod.process_u8(&iq_buf, st.squelch_open && !st.verifying, &mut pcm_buf);
         st.voice_active = dframe.voice_detected;
+        st.ctcss_hz = if st.squelch_open && st.modulation == Modulation::Nfm {
+            dframe.ctcss_hz
+        } else {
+            None
+        };
 
         // Handle Voice Verification (`CHK`) window before opening audio or logging RX.
         if st.verifying {
@@ -1548,6 +1613,122 @@ fn compute_avg_fft(fft: &FftPlan, buf: &[u8], frames: usize) -> ([f32; FFT_SIZE]
     power_to_db(&acc, frames, &mut db);
     let floor = estimate_noise_floor(&db, 132, 892);
     (db, floor)
+}
+
+fn run_analyzer_sweep(
+    st: &mut WorkerState,
+    sdr: &mut Option<Box<dyn SdrStream>>,
+    demod: &mut RadioDemodulator,
+    fft: &FftPlan,
+    rx: &Receiver<EngineCmd>,
+    shared: &Arc<Mutex<Telemetry>>,
+    zones: &Arc<Mutex<SharedZones>>,
+) {
+    let band = st.band();
+    let start_hz = band.start_hz;
+    let end_hz = band.end_hz.max(start_hz + 100_000);
+    let span = (end_hz - start_hz) as u64;
+    let usable: u64 = 720_000;
+    let n_hops = ((span + usable - 1) / usable).clamp(1, 28) as usize;
+
+    let mut bins = [-120.0f32; ANALYZER_BINS];
+    let mut hit = [false; ANALYZER_BINS];
+    let mut sweep_buf = vec![0u8; FFT_SIZE * 2 * 3];
+    let mut interrupted = false;
+
+    for h in 0..n_hops {
+        while let Ok(cmd) = rx.try_recv() {
+            st.apply_cmd(cmd, sdr, demod, zones);
+            if st.stop || !st.analyzer_mode || st.needs_reconnect {
+                interrupted = true;
+                break;
+            }
+        }
+        if interrupted {
+            break;
+        }
+        let dev = match sdr.as_mut() {
+            Some(d) => d,
+            None => return,
+        };
+        let center_hz = if n_hops == 1 {
+            start_hz + (span / 2) as u32
+        } else {
+            let step = span / n_hops as u64;
+            start_hz + ((h as u64 * step) + step / 2).min(span) as u32
+        };
+        if let Err(e) = dev.set_freq(center_hz) {
+            *sdr = None;
+            st.mode = RunMode::NoDevice;
+            st.status_line = format!("Analyzer tune err: {e}");
+            st.publish(shared, zones);
+            return;
+        }
+        if n_hops > 1 {
+            let _ = dev.flush_after_tune(24_576);
+        }
+        if let Err(e) = dev.read_exact(&mut sweep_buf) {
+            *sdr = None;
+            st.mode = RunMode::NoDevice;
+            st.status_line = format!("Analyzer read err: {e}");
+            st.publish(shared, zones);
+            return;
+        }
+        let (db, _flr) = compute_avg_fft(fft, &sweep_buf, 3);
+        // Usable center 720 bins of 1024-pt FFT @ 1.024 MSPS (1 kHz/bin), skipping DC bin 512
+        for k in 152..872usize {
+            if k == 512 {
+                continue;
+            }
+            let freq = center_hz as i64 + (k as i64 - 512) * 1000;
+            if freq < start_hz as i64 || freq > end_hz as i64 {
+                continue;
+            }
+            let idx = ((((freq - start_hz as i64) as u64) * (ANALYZER_BINS as u64 - 1)) / span.max(1))
+                .min(ANALYZER_BINS as u64 - 1) as usize;
+            let val = db[k] - 32.0; // align onto familiar -105..-25 dBm scale
+            if !hit[idx] || val > bins[idx] {
+                bins[idx] = val;
+                hit[idx] = true;
+            }
+        }
+    }
+
+    if interrupted {
+        return;
+    }
+
+    // Fill any unhit bin on ultra-wide overview bands by nearest neighbor
+    let mut last_v = -95.0f32;
+    for i in 0..ANALYZER_BINS {
+        if hit[i] {
+            last_v = bins[i];
+        } else {
+            bins[i] = last_v;
+        }
+    }
+    let mut sorted = bins;
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let noise = sorted[ANALYZER_BINS / 2];
+
+    let mut peak_bin = 0usize;
+    let mut peak_val = -200.0f32;
+    for i in 0..ANALYZER_BINS {
+        st.band_spec_db[i] = bins[i];
+        if st.band_sweep_seq == 0 || bins[i] > st.band_max_db[i] {
+            st.band_max_db[i] = bins[i];
+        }
+        if st.band_max_db[i] > peak_val {
+            peak_val = st.band_max_db[i];
+            peak_bin = i;
+        }
+    }
+    st.band_noise_db = noise;
+    st.band_peak_bin = peak_bin;
+    st.band_sweep_seq = st.band_sweep_seq.wrapping_add(1);
+    st.mode = RunMode::Analyzer;
+    st.status_line = format!("{} · {} hops", band.name, n_hops);
+    st.publish(shared, zones);
 }
 
 fn fill_mini_spectrum(

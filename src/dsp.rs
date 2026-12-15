@@ -47,6 +47,57 @@ fn design_lpf<const N: usize>(cutoff_hz: f32, sample_rate_hz: f32) -> [f32; N] {
     coeffs
 }
 
+/// 38 standard EIA CTCSS sub-tones (67.0 – 250.3 Hz) for PMR446 / 2m / 70cm / Marine NFM.
+const CTCSS_TONES: &[f32] = &[
+    67.0, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5, 94.8, 97.4,
+    100.0, 103.5, 107.2, 110.9, 114.8, 118.8, 123.0, 127.3, 131.8, 136.5,
+    141.3, 146.2, 151.4, 156.7, 162.2, 167.9, 173.8, 179.9, 186.2, 192.8,
+    203.5, 210.7, 218.1, 225.7, 233.6, 241.8, 250.3,
+];
+
+fn detect_ctcss_2khz(samples: &[f32]) -> Option<f32> {
+    let n = samples.len();
+    if n < 256 {
+        return None;
+    }
+    let mean = samples.iter().sum::<f32>() / n as f32;
+    let mut win_s = [0.0f32; 512];
+    let len = n.min(512);
+    for (i, dst) in win_s.iter_mut().take(len).enumerate() {
+        let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (len - 1) as f32).cos());
+        *dst = (samples[i] - mean) * w;
+    }
+    let mut powers = [0.0f32; 38];
+    let mut best_i = 0usize;
+    let mut best_p = 0.0f32;
+    for (ti, &hz) in CTCSS_TONES.iter().enumerate() {
+        let w = 2.0 * PI * hz / 2000.0;
+        let coeff = 2.0 * w.cos();
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        for &x in &win_s[..len] {
+            let s0 = x + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        let p = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+        powers[ti] = p;
+        if p > best_p {
+            best_p = p;
+            best_i = ti;
+        }
+    }
+    let mut sorted = powers;
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let med = sorted[sorted.len() / 2].max(1e-12);
+    let snr_db = 10.0 * (best_p / med).max(1e-6).log10();
+    if snr_db >= 9.5 && best_p > 1e-4 {
+        Some(CTCSS_TONES[best_i])
+    } else {
+        None
+    }
+}
+
 /// Metrics returned for each processed I/Q block (~16 ms = 256 audio samples).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DemodFrame {
@@ -55,6 +106,7 @@ pub struct DemodFrame {
     pub voice_detected: bool,
     #[allow(dead_code)]
     pub voice_ratio: f32,
+    pub ctcss_hz: Option<f32>,
 }
 
 /// Lightweight 16 kHz speech vs noise/chirp/dead-carrier detector.
@@ -246,6 +298,12 @@ pub struct RadioDemodulator {
     // Voice Activity Detector + reusable raw-audio scratch buffer
     vad: VoiceDetector,
     vad_buf: Vec<f32>,
+
+    // Live CTCSS sub-tone detector (16 kHz -> 2 kHz decimator + 512-sample Goertzel)
+    ctcss_acc: f32,
+    ctcss_decim: usize,
+    ctcss_buf: Vec<f32>,
+    last_ctcss_hz: Option<f32>,
 }
 
 impl RadioDemodulator {
@@ -281,6 +339,10 @@ impl RadioDemodulator {
             squelch_env: 0.0,
             vad: VoiceDetector::new(),
             vad_buf: Vec::with_capacity(512),
+            ctcss_acc: 0.0,
+            ctcss_decim: 0,
+            ctcss_buf: Vec::with_capacity(512),
+            last_ctcss_hz: None,
         }
     }
 
@@ -318,6 +380,10 @@ impl RadioDemodulator {
         self.squelch_env = 0.0;
         self.vad.reset();
         self.vad_buf.clear();
+        self.ctcss_acc = 0.0;
+        self.ctcss_decim = 0;
+        self.ctcss_buf.clear();
+        self.last_ctcss_hz = None;
     }
 
     pub fn process_u8(
@@ -444,6 +510,7 @@ impl RadioDemodulator {
             rssi_db,
             voice_detected,
             voice_ratio,
+            ctcss_hz: None,
         }
     }
 
@@ -511,6 +578,19 @@ impl RadioDemodulator {
             self.nfm_audio_acc = 0.0;
             self.nfm_audio_count = 0;
 
+            // Feed raw pre-HPF discriminator audio to 2 kHz CTCSS sub-tone bank
+            self.ctcss_acc += sample_16k;
+            self.ctcss_decim += 1;
+            if self.ctcss_decim >= 8 {
+                self.ctcss_buf.push(self.ctcss_acc * 0.125);
+                self.ctcss_acc = 0.0;
+                self.ctcss_decim = 0;
+                if self.ctcss_buf.len() >= 512 {
+                    self.last_ctcss_hz = detect_ctcss_2khz(&self.ctcss_buf);
+                    self.ctcss_buf.clear();
+                }
+            }
+
             // 250 Hz HPF strips DC offset and CTCSS repeater tones (67–250 Hz).
             let hp = sample_16k - self.prev_env + 0.905 * self.dc_y;
             self.prev_env = sample_16k;
@@ -534,6 +614,7 @@ impl RadioDemodulator {
             rssi_db,
             voice_detected,
             voice_ratio,
+            ctcss_hz: self.last_ctcss_hz,
         }
     }
 
@@ -614,6 +695,7 @@ impl RadioDemodulator {
             rssi_db,
             voice_detected: true,
             voice_ratio: 5.0,
+            ctcss_hz: None,
         }
     }
 }

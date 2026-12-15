@@ -11,15 +11,45 @@ mod engine;
 mod fft;
 mod freqdb;
 mod monitor;
+mod recon;
 mod sdr;
 
 use bandplan::{BANDS, Modulation, band_index_by_id, format_freq_mhz, format_step};
-use engine::{EngineCmd, EngineConfig, EngineHandle, RunMode, SPECTRUM_BARS, SharedZones, Telemetry};
+use engine::{
+    ANALYZER_BINS, EngineCmd, EngineConfig, EngineHandle, RunMode, SPECTRUM_BARS, SharedZones,
+    Telemetry,
+};
 use gh0st_app::gfx::Rect;
 use gh0st_app::prelude::*;
 use monitor::{ChannelEntry, MonitorStyle, SkipState, ZoneSummary};
+use recon::{DEFAULT_REF_LAT, DEFAULT_REF_LON, ReconHandle, ReconMode, ReconSnapshot};
 use sdr::SourceKind;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+const WFALL_ROWS: usize = 22;
+
+#[inline]
+fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+}
+
+fn thermal_color(val: u8) -> u16 {
+    let v = val.min(100) as i32;
+    let (r, g, b) = if v < 25 {
+        (4, 10 + v * 3, 28 + v * 6)
+    } else if v < 50 {
+        let t = v - 25;
+        (4, 85 + t * 6, 178 - t * 4)
+    } else if v < 75 {
+        let t = v - 50;
+        (t * 10, 235, 78 - t * 3)
+    } else {
+        let t = v - 75;
+        (250, (235 - t * 8).max(20), 0)
+    };
+    rgb565(r as u8, g as u8, b as u8)
+}
 
 // Persisted setting keys (namespaced under `airseek.*`).
 const KEY_BAND_ID: &str = "airseek.band_id";
@@ -58,6 +88,18 @@ const CMD_HANG: u32 = 17;
 const CMD_SOURCE: u32 = 18;
 const CMD_RECONNECT: u32 = 19;
 const CMD_KEEP_AWAKE: u32 = 20;
+const CMD_ANALYZER: u32 = 22;
+const CMD_SPEC_BASE: u32 = 23;
+const CMD_SPEC_DELTA: u32 = 24;
+const CMD_SPEC_WFALL: u32 = 25;
+const CMD_SPEC_CLEAR: u32 = 26;
+const CMD_SPEC_NEXT_BAND: u32 = 27;
+const CMD_OPEN_RECON: u32 = 28;
+
+// ReconPage command IDs.
+const REC_MODE: u32 = 301;
+const REC_OPT: u32 = 302;
+const REC_VIEW: u32 = 303;
 
 // ChannelsPage command IDs.
 const CH_HOP_ONLY: u32 = 101;
@@ -130,6 +172,18 @@ struct AirSeekPage {
     tel: Telemetry,
     last_seq: u64,
     in_front: bool,
+
+    // On-device FFT Spectrum Analyzer + Thermal Waterfall + Baseline/Delta Anomaly state
+    analyzer_view: bool,
+    show_waterfall: bool,
+    show_max_hold: bool,
+    marker_bin: usize,
+    waterfall: Vec<[u8; ANALYZER_BINS]>,
+    baseline_db: Option<[f32; ANALYZER_BINS]>,
+    baseline_accum: [f32; ANALYZER_BINS],
+    baseline_left: u8,
+    delta_view: bool,
+    last_band_sweep: u32,
 }
 
 impl AirSeekPage {
@@ -180,7 +234,25 @@ impl AirSeekPage {
             tel: Telemetry::initial(&cfg, "New Zone"),
             last_seq: 0,
             in_front: true,
+            analyzer_view: false,
+            show_waterfall: true,
+            show_max_hold: true,
+            marker_bin: ANALYZER_BINS / 2,
+            waterfall: Vec::with_capacity(WFALL_ROWS),
+            baseline_db: None,
+            baseline_accum: [0.0; ANALYZER_BINS],
+            baseline_left: 0,
+            delta_view: false,
+            last_band_sweep: 0,
         }
+    }
+
+    fn marker_freq_hz(&self) -> u32 {
+        let b = &BANDS[self.band_idx];
+        let span = b.end_hz.saturating_sub(b.start_hz).max(1);
+        b.start_hz
+            + ((span as u64 * self.marker_bin.min(ANALYZER_BINS - 1) as u64)
+                / (ANALYZER_BINS as u64 - 1)) as u32
     }
 
     fn current_source(&self) -> SourceKind {
@@ -220,6 +292,10 @@ impl AirSeekPage {
         self.step_idx = 0;
         self.freq_hz = b.default_hz;
         self.modulation = b.modulation;
+        self.waterfall.clear();
+        self.baseline_db = None;
+        self.baseline_left = 0;
+        self.delta_view = false;
         self.refresh_context();
         self.save_settings(cx);
         self.send(EngineCmd::SetBand(
@@ -316,6 +392,37 @@ impl AirSeekPage {
                 self.freq_hz = snap.freq_hz;
                 self.monitoring = snap.monitoring;
                 self.modulation = snap.modulation;
+                if self.analyzer_view && snap.band_sweep_seq != self.last_band_sweep {
+                    self.last_band_sweep = snap.band_sweep_seq;
+                    if self.baseline_left > 0 {
+                        for i in 0..ANALYZER_BINS {
+                            self.baseline_accum[i] += snap.band_spec_db[i];
+                        }
+                        self.baseline_left -= 1;
+                        if self.baseline_left == 0 {
+                            let mut base = [0.0f32; ANALYZER_BINS];
+                            for i in 0..ANALYZER_BINS {
+                                base[i] = self.baseline_accum[i] / 3.0;
+                            }
+                            self.baseline_db = Some(base);
+                        }
+                    }
+                    let mut row = [0u8; ANALYZER_BINS];
+                    let delta_on = self.delta_view && self.baseline_db.is_some();
+                    for i in 0..ANALYZER_BINS {
+                        let norm = if delta_on {
+                            let base = self.baseline_db.unwrap()[i];
+                            ((snap.band_spec_db[i] - base - 1.5) / 28.0).clamp(0.0, 1.0)
+                        } else {
+                            ((snap.band_spec_db[i] - (snap.band_noise_db - 2.0)) / 42.0).clamp(0.0, 1.0)
+                        };
+                        row[i] = (norm * 100.0) as u8;
+                    }
+                    if self.waterfall.len() >= WFALL_ROWS {
+                        self.waterfall.pop();
+                    }
+                    self.waterfall.insert(0, row);
+                }
                 self.tel = snap;
                 self.refresh_context();
                 return true;
@@ -380,6 +487,7 @@ impl Page for AirSeekPage {
             RunMode::Verifying => Some(("CHK", Tone::Info)),
             RunMode::Monitoring => Some(("MON", Tone::Info)),
             RunMode::Mapping => Some(("MAP", Tone::Info)),
+            RunMode::Analyzer => Some((if self.delta_view { "DELTA" } else { "SPEC" }, Tone::Info)),
             RunMode::SeekingUp | RunMode::SeekingDown => Some(("SEEK", Tone::Info)),
             RunMode::Holding => Some(("HOLD", Tone::Warning)),
             RunMode::Connecting => Some(("INIT", Tone::Info)),
@@ -393,6 +501,23 @@ impl Page for AirSeekPage {
     }
 
     fn bars(&self) -> Bars {
+        if self.analyzer_view {
+            let base_lbl = if self.baseline_db.is_some() { "ClrBs" } else { "Base" };
+            return Bars::top()
+                .chip(5, Chip::new("radio", BANDS[self.band_idx].id).runs(CMD_SPEC_NEXT_BAND))
+                .chip(
+                    6,
+                    Chip::new("layers", base_lbl)
+                        .runs(CMD_SPEC_BASE)
+                        .on(self.baseline_db.is_some()),
+                )
+                .chip(
+                    7,
+                    Chip::new("zap", "Delta")
+                        .runs(CMD_SPEC_DELTA)
+                        .on(self.delta_view),
+                );
+        }
         let next_label = if self.monitoring { "Next" } else { "Seek>" };
         Bars::top()
             .chip(
@@ -406,6 +531,20 @@ impl Page for AirSeekPage {
     }
 
     fn commands(&self, c: &mut Commands) {
+        c.group("Recon & Spectrum");
+        c.add(
+            Command::toggle(CMD_ANALYZER, "FFT Spectrum & Waterfall", self.analyzer_view).keys("w"),
+        );
+        c.add(
+            Command::action(CMD_OPEN_RECON, "Digital Recon (ADS-B/AIS/433)")
+                .keys("t")
+                .opens(),
+        );
+        c.add(Command::action(CMD_SPEC_BASE, "Capture/Clear Baseline").keys("n"));
+        c.add(Command::toggle(CMD_SPEC_DELTA, "Delta Anomaly (Live-Base)", self.delta_view).keys("d"));
+        c.add(Command::toggle(CMD_SPEC_WFALL, "Spectrum Waterfall", self.show_waterfall).keys("h"));
+        c.add(Command::action(CMD_SPEC_CLEAR, "Clear Peak-Hold & Wfall").keys("p"));
+
         c.group("Bands & Monitor");
         c.add(
             Command::action(CMD_BANDS, "Switch band")
@@ -559,6 +698,10 @@ impl Page for AirSeekPage {
             }
             None => {}
         }
+        // Re-start SDR engine if we just returned from ReconPage (which owned the RTL-SDR)
+        if self.engine.is_none() && self.in_front {
+            self.start_engine(cx);
+        }
     }
 
     fn front(&mut self, in_front: bool, cx: &mut Cx) {
@@ -677,6 +820,56 @@ impl Page for AirSeekPage {
                 self.keep_awake = !self.keep_awake;
                 cx.keep_awake(self.keep_awake);
             }
+            CMD_ANALYZER => {
+                self.analyzer_view = !self.analyzer_view;
+                self.waterfall.clear();
+                self.send(EngineCmd::SetAnalyzer(self.analyzer_view));
+            }
+            CMD_SPEC_NEXT_BAND => {
+                let next = (self.band_idx + 1) % BANDS.len();
+                self.switch_to_band(next, cx);
+                if self.analyzer_view {
+                    self.send(EngineCmd::SetAnalyzer(true));
+                }
+            }
+            CMD_SPEC_BASE => {
+                if self.baseline_db.is_some() || self.baseline_left > 0 {
+                    self.baseline_db = None;
+                    self.baseline_left = 0;
+                    self.delta_view = false;
+                    cx.toast("Baseline cleared");
+                } else {
+                    self.baseline_accum = [0.0; ANALYZER_BINS];
+                    self.baseline_left = 3;
+                    cx.toast("Capturing 3x baseline…");
+                }
+            }
+            CMD_SPEC_DELTA => {
+                if self.baseline_db.is_none() {
+                    self.baseline_db = Some(self.tel.band_spec_db);
+                    self.delta_view = true;
+                    self.waterfall.clear();
+                    cx.toast("Snap Baseline + Delta ON");
+                } else {
+                    self.delta_view = !self.delta_view;
+                    self.waterfall.clear();
+                }
+            }
+            CMD_SPEC_WFALL => {
+                self.show_waterfall = !self.show_waterfall;
+            }
+            CMD_SPEC_CLEAR => {
+                self.waterfall.clear();
+                self.send(EngineCmd::ResetMaxHold);
+                cx.toast("Peaks cleared");
+            }
+            CMD_OPEN_RECON => {
+                // Release rtl_tcp cleanly so ReconPage owns the USB RTL-SDR dongle!
+                self.analyzer_view = false;
+                self.stop_engine(cx);
+                let data_dir = cx.data_dir();
+                cx.push(ReconPage::new(data_dir, self.use_demo));
+            }
             _ => {}
         }
     }
@@ -700,6 +893,38 @@ impl Page for AirSeekPage {
     }
 
     fn key(&mut self, key: Key, cx: &mut Cx) {
+        if self.analyzer_view {
+            match key {
+                Key::Left => {
+                    self.marker_bin = self.marker_bin.saturating_sub(2);
+                    cx.redraw();
+                }
+                Key::Right => {
+                    self.marker_bin = (self.marker_bin + 2).min(ANALYZER_BINS - 1);
+                    cx.redraw();
+                }
+                Key::Up => {
+                    self.marker_bin = self.tel.band_peak_bin.min(ANALYZER_BINS - 1);
+                    cx.redraw();
+                }
+                Key::Down => {
+                    self.show_max_hold = !self.show_max_hold;
+                    cx.redraw();
+                }
+                Key::Enter => {
+                    let target = BANDS[self.band_idx]
+                        .snap(self.marker_freq_hz(), self.current_step_hz());
+                    self.analyzer_view = false;
+                    self.freq_hz = target;
+                    self.monitoring = false;
+                    self.send(EngineCmd::SetAnalyzer(false));
+                    self.send(EngineCmd::Tune(target));
+                    cx.toast(&format!("Tuned {} MHz", format_freq_mhz(target)));
+                }
+                _ => {}
+            }
+            return;
+        }
         match key {
             Key::Left => {
                 self.monitoring = false;
@@ -735,6 +960,151 @@ impl Page for AirSeekPage {
         let t = *ui.theme();
         let (x, w) = ui.column();
         let band = &BANDS[self.band_idx];
+
+        if self.analyzer_view {
+            let mbin = self.marker_bin.min(ANALYZER_BINS - 1);
+            let m_hz = self.marker_freq_hz();
+            let m_live = self.tel.band_spec_db[mbin];
+            let m_peak = self.tel.band_max_db[mbin];
+            let delta_on = self.delta_view && self.baseline_db.is_some();
+
+            // 1. Marker readout header (16 px)
+            let r1 = ui.take(16);
+            let hdr = if let Some(base) = self.baseline_db.as_ref() {
+                let dm = m_live - base[mbin];
+                let tag = if dm >= 6.0 { "NEW!" } else if delta_on { "DELTA" } else { "BASE" };
+                format!(
+                    "{} {}M {:+.0}dB PK:{:.0} {}",
+                    if delta_on { "dMKR" } else { "MKR" },
+                    format_freq_mhz(m_hz),
+                    dm,
+                    m_peak,
+                    tag
+                )
+            } else if self.baseline_left > 0 {
+                format!("CAPTURING BASELINE ({})…", self.baseline_left)
+            } else {
+                format!(
+                    "MKR {}M  {:.0}dB  PK:{:.0}  FLR:{:.0}",
+                    format_freq_mhz(m_hz),
+                    m_live,
+                    m_peak,
+                    self.tel.band_noise_db
+                )
+            };
+            let hdr_col = if self.baseline_db.is_some_and(|b| m_live - b[mbin] >= 6.0) {
+                t.c.tone(Tone::Critical)
+            } else {
+                t.c.accent
+            };
+            t.f.small_bold.draw_elided(ui.canvas(), x, r1.y + 11, &hdr, w, hdr_col);
+
+            // 2. Spectrum plot (54 px with waterfall, 94 px without)
+            let spec_h = if self.show_waterfall { 54 } else { 94 };
+            let r2 = ui.take(spec_h);
+            let sbox = Rect::new(x, r2.y + 1, w, r2.h - 2);
+            ui.canvas().round_rect(sbox, 3, t.c.surface);
+
+            let ix = sbox.x + 2;
+            let iy = sbox.y + 2;
+            let iw = (sbox.w - 4).max(1);
+            let ih = (sbox.h - 4).max(1);
+
+            let val_to_y = |v: f32| -> i32 {
+                let norm = if delta_on {
+                    (v / 36.0).clamp(0.0, 1.0)
+                } else {
+                    ((v + 108.0) / 76.0).clamp(0.0, 1.0)
+                };
+                iy + ih - (norm * ih as f32) as i32
+            };
+            if delta_on {
+                let ty = val_to_y(6.0);
+                ui.canvas().fill(Rect::new(ix, ty, iw, 1), rgb565(170, 50, 50));
+            } else {
+                let flr_y = val_to_y(self.tel.band_noise_db);
+                ui.canvas().fill(Rect::new(ix, flr_y, iw, 1), rgb565(55, 72, 95));
+            }
+
+            for i in 0..ANALYZER_BINS {
+                let bx0 = ix + (i as i32 * iw) / ANALYZER_BINS as i32;
+                let bx1 = ix + ((i + 1) as i32 * iw) / ANALYZER_BINS as i32;
+                let bw = (bx1 - bx0).max(1);
+                let base_v = self.baseline_db.map(|b| b[i]);
+                let delta_v = base_v.map(|b| self.tel.band_spec_db[i] - b).unwrap_or(0.0);
+                let is_anom = base_v.is_some() && delta_v >= 6.0;
+                let plot_v = if delta_on { delta_v.max(0.0) } else { self.tel.band_spec_db[i] };
+                let live_y = val_to_y(plot_v);
+                let bh = (iy + ih - live_y).max(0);
+                if bh > 0 {
+                    let snr = self.tel.band_spec_db[i] - self.tel.band_noise_db;
+                    let col = if is_anom {
+                        t.c.tone(Tone::Critical)
+                    } else if snr >= self.tel.squelch_db as f32 {
+                        t.c.tone(Tone::Ok)
+                    } else {
+                        t.c.accent
+                    };
+                    ui.canvas().fill(Rect::new(bx0, live_y, bw, bh), col);
+                }
+                if let Some(bv) = base_v {
+                    if !delta_on {
+                        ui.canvas().fill(Rect::new(bx0, val_to_y(bv), bw, 1), rgb565(45, 212, 191));
+                    }
+                    if is_anom {
+                        ui.canvas().fill(Rect::new(bx0, iy, bw, 3), t.c.tone(Tone::Critical));
+                    }
+                }
+                if self.show_max_hold {
+                    let pk_v = if delta_on {
+                        (self.tel.band_max_db[i] - base_v.unwrap_or(self.tel.band_noise_db)).max(0.0)
+                    } else {
+                        self.tel.band_max_db[i]
+                    };
+                    ui.canvas().fill(Rect::new(bx0, val_to_y(pk_v), bw, 2), t.c.tone(Tone::Warning));
+                }
+            }
+            let mx = ix + (mbin as i32 * iw) / ANALYZER_BINS as i32;
+            ui.canvas().fill(Rect::new(mx, iy, 1, ih), t.c.tone(Tone::Critical));
+
+            // 3. Scrolling Thermal Waterfall (42 px)
+            if self.show_waterfall {
+                let r3 = ui.take(42);
+                let wbox = Rect::new(x, r3.y + 2, w, r3.h - 3);
+                ui.canvas().fill(wbox, rgb565(6, 10, 18));
+                let wx = wbox.x + 2;
+                let wy = wbox.y + 1;
+                let ww = (wbox.w - 4).max(1);
+                let row_h = ((wbox.h - 2) / WFALL_ROWS as i32).max(1);
+                for (ri, row) in self.waterfall.iter().take(WFALL_ROWS).enumerate() {
+                    let ry = wy + ri as i32 * row_h;
+                    if ry + row_h > wbox.y + wbox.h {
+                        break;
+                    }
+                    for (i, &val) in row.iter().enumerate() {
+                        let bx0 = wx + (i as i32 * ww) / ANALYZER_BINS as i32;
+                        let bx1 = wx + ((i + 1) as i32 * ww) / ANALYZER_BINS as i32;
+                        ui.canvas().fill(
+                            Rect::new(bx0, ry, (bx1 - bx0).max(1), row_h),
+                            thermal_color(val),
+                        );
+                    }
+                }
+                ui.canvas().fill(Rect::new(mx, wy, 1, wbox.h - 2), rgb565(255, 255, 255));
+            }
+
+            // 4. Footer axis
+            let r4 = ui.take(14);
+            let s_lbl = format_freq_mhz(band.start_hz);
+            let e_lbl = format_freq_mhz(band.end_hz);
+            let c_lbl = "Ent=Tune · w=Back · t=Recon";
+            t.f.small.draw(ui.canvas(), x, r4.y + 10, &s_lbl, t.c.muted);
+            let ew = t.f.small.measure(&e_lbl);
+            t.f.small.draw(ui.canvas(), x + w - ew, r4.y + 10, &e_lbl, t.c.muted);
+            let cw = t.f.small.measure(c_lbl);
+            t.f.small.draw(ui.canvas(), x + (w - cw) / 2, r4.y + 10, c_lbl, t.c.muted);
+            return;
+        }
 
         // 1. Frequency row (30 px) + mode/step badge on right.
         let freq_rect = ui.take(30);
@@ -818,19 +1188,23 @@ impl Page for AirSeekPage {
         t.f.small
             .draw(ui.canvas(), x, meter_row.y + 9, &label_str, t.c.muted);
 
-        let right_lbl = if self.tel.mode == RunMode::Verifying {
-            "CHK"
+        let right_lbl = if let Some(ct) = self.tel.ctcss_hz {
+            format!("CT {ct:.1}Hz")
+        } else if self.tel.mode == RunMode::Verifying {
+            "CHK".into()
         } else if self.tel.squelch_open {
             if self.tel.voice_filter && self.tel.modulation != Modulation::Wfm {
-                "VOICE"
+                "VOICE".into()
             } else {
-                "OPEN"
+                "OPEN".into()
             }
         } else {
-            "MUTED"
+            "MUTED".into()
         };
-        let rw = t.f.small.measure(right_lbl);
-        let right_col = if self.tel.mode == RunMode::Verifying {
+        let rw = t.f.small.measure(&right_lbl);
+        let right_col = if self.tel.ctcss_hz.is_some() {
+            t.c.tone(Tone::Warning)
+        } else if self.tel.mode == RunMode::Verifying {
             t.c.tone(Tone::Info)
         } else if self.tel.squelch_open {
             t.c.tone(Tone::Ok)
@@ -838,7 +1212,7 @@ impl Page for AirSeekPage {
             t.c.muted
         };
         t.f.small
-            .draw(ui.canvas(), x + w - rw, meter_row.y + 9, right_lbl, right_col);
+            .draw(ui.canvas(), x + w - rw, meter_row.y + 9, &right_lbl, right_col);
 
         let bar_y = meter_row.y + 13;
         let bar_h = 7;
@@ -1421,6 +1795,340 @@ impl Page for ZonesPage {
             .collect();
 
         ui.list(&self.list, &rows);
+    }
+}
+
+/// Page 5: Standalone Digital RF Recon (`t` key) — ADS-B 1090 Radar, AIS 162 Vessels, rtl_433 / TPMS!
+struct ReconPage {
+    data_dir: PathBuf,
+    demo: bool,
+    mode: ReconMode,
+    rtl433_freq_hz: u32,
+    radar_view: bool,
+    range_km: f32,
+    scroll: usize,
+    handle: Option<ReconHandle>,
+    timer: Option<Timer>,
+    snap: ReconSnapshot,
+    last_seq: u64,
+}
+
+impl ReconPage {
+    fn new(data_dir: PathBuf, demo: bool) -> Self {
+        Self {
+            data_dir,
+            demo,
+            mode: ReconMode::Adsb1090,
+            rtl433_freq_hz: 433_920_000,
+            radar_view: true,
+            range_km: 100.0,
+            scroll: 0,
+            handle: None,
+            timer: None,
+            snap: ReconSnapshot::initial(ReconMode::Adsb1090, 433_920_000),
+            last_seq: 0,
+        }
+    }
+
+    fn restart_worker(&mut self) {
+        if let Some(mut h) = self.handle.take() {
+            h.stop();
+        }
+        self.scroll = 0;
+        self.last_seq = 0;
+        self.snap = ReconSnapshot::initial(self.mode, self.rtl433_freq_hz);
+        self.handle = Some(ReconHandle::spawn(
+            self.mode,
+            self.rtl433_freq_hz,
+            self.data_dir.clone(),
+            self.demo,
+        ));
+    }
+
+    fn draw_radar(&self, ui: &mut Ui, x: i32, w: i32, h: i32) {
+        let t = *ui.theme();
+        let area = ui.take(h);
+        let box_r = Rect::new(x, area.y + 1, w, area.h - 2);
+        ui.canvas().fill(box_r, rgb565(6, 11, 20));
+
+        // Left square circular radar scope + right telemetry legend
+        let rad = ((box_r.h - 8) / 2).min(48).max(20);
+        let cx = box_r.x + rad + 8;
+        let cy = box_r.y + box_r.h / 2;
+
+        // Concentric range rings (50% & 100%) via pixel circle plot
+        for (r_frac, col) in [(0.5f32, rgb565(24, 42, 62)), (1.0f32, rgb565(42, 72, 102))] {
+            let rr = (rad as f32 * r_frac) as i32;
+            for deg in (0..360).step_by(4) {
+                let a = (deg as f32).to_radians();
+                let px = cx + (rr as f32 * a.cos()) as i32;
+                let py = cy + (rr as f32 * a.sin()) as i32;
+                ui.canvas().fill(Rect::new(px, py, 1, 1), col);
+            }
+        }
+        // Crosshair + receiver QTH dot
+        ui.canvas().fill(Rect::new(cx - rad, cy, rad * 2 + 1, 1), rgb565(18, 32, 48));
+        ui.canvas().fill(Rect::new(cx, cy - rad, 1, rad * 2 + 1), rgb565(18, 32, 48));
+        ui.canvas().fill(Rect::new(cx - 2, cy - 2, 4, 4), rgb565(244, 114, 182));
+
+        let km_per_deg_lat = 111.32f64;
+        let km_per_deg_lon = 111.32f64 * DEFAULT_REF_LAT.to_radians().cos();
+
+        let info_x = cx + rad + 10;
+        let info_w = (box_r.x + box_r.w - info_x - 3).max(40);
+        let mut y_cur = box_r.y + 12;
+
+        if self.mode == ReconMode::Adsb1090 {
+            let hdr = format!("ADS-B {}km ({})", self.range_km as i32, self.snap.aircraft.len());
+            t.f.small_bold.draw_elided(ui.canvas(), info_x, y_cur, &hdr, info_w, t.c.accent);
+            y_cur += 14;
+            for (idx, ac) in self.snap.aircraft.iter().enumerate() {
+                if let (Some(lat), Some(lon)) = (ac.lat, ac.lon) {
+                    let dx_km = (lon - DEFAULT_REF_LON) * km_per_deg_lon;
+                    let dy_km = (lat - DEFAULT_REF_LAT) * km_per_deg_lat;
+                    let px = cx + ((dx_km / self.range_km as f64) * rad as f64) as i32;
+                    let py = cy - ((dy_km / self.range_km as f64) * rad as f64) as i32;
+                    if (px - cx).abs() <= rad && (py - cy).abs() <= rad {
+                        ui.canvas().fill(Rect::new(px - 2, py - 2, 4, 4), t.c.accent);
+                    }
+                }
+                if idx < 5 && y_cur <= box_r.y + box_r.h - 4 {
+                    let name = if ac.callsign.is_empty() { &ac.icao } else { &ac.callsign };
+                    let fl = ac.alt_ft.map(|a| format!("F{:03}", (a / 100).max(0))).unwrap_or_else(|| "—".into());
+                    let dk = ac.dist_km.map(|d| format!("{d:.0}k")).unwrap_or_else(|| "—".into());
+                    let row = format!("{name:<7} {fl} {dk}");
+                    t.f.small.draw_elided(ui.canvas(), info_x, y_cur, &row, info_w, t.c.fg);
+                    y_cur += 13;
+                }
+            }
+            if self.snap.aircraft.is_empty() {
+                t.f.small.draw_elided(ui.canvas(), info_x, y_cur, "Listening 1090…", info_w, t.c.muted);
+            }
+        } else {
+            let hdr = format!("AIS {}km ({})", self.range_km as i32, self.snap.vessels.len());
+            t.f.small_bold.draw_elided(ui.canvas(), info_x, y_cur, &hdr, info_w, t.c.tone(Tone::Ok));
+            y_cur += 14;
+            for (idx, v) in self.snap.vessels.iter().enumerate() {
+                if let (Some(lat), Some(lon)) = (v.lat, v.lon) {
+                    let dx_km = (lon - DEFAULT_REF_LON) * km_per_deg_lon;
+                    let dy_km = (lat - DEFAULT_REF_LAT) * km_per_deg_lat;
+                    let px = cx + ((dx_km / self.range_km as f64) * rad as f64) as i32;
+                    let py = cy - ((dy_km / self.range_km as f64) * rad as f64) as i32;
+                    if (px - cx).abs() <= rad && (py - cy).abs() <= rad {
+                        ui.canvas().fill(Rect::new(px - 2, py - 2, 4, 4), t.c.tone(Tone::Ok));
+                    }
+                }
+                if idx < 5 && y_cur <= box_r.y + box_r.h - 4 {
+                    let name = if v.name.is_empty() { &v.mmsi } else { &v.name };
+                    let sog = v.sog_kt.map(|s| format!("{s:.0}kt")).unwrap_or_else(|| "—".into());
+                    let row = format!("{name} {sog}");
+                    t.f.small.draw_elided(ui.canvas(), info_x, y_cur, &row, info_w, t.c.fg);
+                    y_cur += 13;
+                }
+            }
+            if self.snap.vessels.is_empty() {
+                t.f.small.draw_elided(ui.canvas(), info_x, y_cur, "Listening 162MHz…", info_w, t.c.muted);
+            }
+        }
+    }
+}
+
+impl Page for ReconPage {
+    fn title(&self) -> &str {
+        "Digital Recon"
+    }
+
+    fn icon(&self) -> &str {
+        "radar"
+    }
+
+    fn status(&self) -> Option<(&str, Tone)> {
+        if self.snap.running {
+            Some((self.mode.label(), Tone::Ok))
+        } else {
+            Some(("STOP", Tone::Warning))
+        }
+    }
+
+    fn bars(&self) -> Bars {
+        let opt_lbl = match self.mode {
+            ReconMode::Rtl433 => {
+                if self.rtl433_freq_hz > 600_000_000 {
+                    "868M"
+                } else {
+                    "433M"
+                }
+            }
+            _ => match self.range_km as i32 {
+                50 => "50km",
+                200 => "200k",
+                _ => "100k",
+            },
+        };
+        let view_lbl = if self.mode == ReconMode::Rtl433 {
+            "List"
+        } else if self.radar_view {
+            "List"
+        } else {
+            "Radar"
+        };
+        Bars::top()
+            .chip(5, Chip::new("repeat", self.mode.label()).runs(REC_MODE))
+            .chip(6, Chip::new("radio", opt_lbl).runs(REC_OPT))
+            .chip(7, Chip::new("layers", view_lbl).runs(REC_VIEW))
+    }
+
+    fn start(&mut self, cx: &mut Cx) {
+        self.timer = Some(cx.every(300));
+        self.restart_worker();
+    }
+
+    fn stop(&mut self, cx: &mut Cx) {
+        if let Some(t) = self.timer.take() {
+            cx.cancel(t);
+        }
+        if let Some(mut h) = self.handle.take() {
+            h.stop();
+        }
+    }
+
+    fn timer(&mut self, _: Timer, cx: &mut Cx) {
+        if let Some(h) = self.handle.as_ref() {
+            let s = h.snapshot();
+            if s.seq != self.last_seq {
+                self.last_seq = s.seq;
+                self.snap = s;
+                cx.redraw();
+            }
+        }
+    }
+
+    fn command(&mut self, id: u32, _: Step, cx: &mut Cx) {
+        match id {
+            REC_MODE => {
+                self.mode = self.mode.next();
+                self.restart_worker();
+                cx.toast(&format!("Recon: {}", self.mode.label()));
+            }
+            REC_OPT => {
+                if self.mode == ReconMode::Rtl433 {
+                    self.rtl433_freq_hz = if self.rtl433_freq_hz > 600_000_000 {
+                        433_920_000
+                    } else {
+                        868_300_000
+                    };
+                    self.restart_worker();
+                } else {
+                    self.range_km = match self.range_km as i32 {
+                        50 => 100.0,
+                        100 => 200.0,
+                        _ => 50.0,
+                    };
+                    cx.redraw();
+                }
+            }
+            REC_VIEW => {
+                self.radar_view = !self.radar_view;
+                cx.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, key: Key, cx: &mut Cx) {
+        match key {
+            Key::Up => {
+                self.scroll = self.scroll.saturating_sub(1);
+                cx.redraw();
+            }
+            Key::Down => {
+                self.scroll = self.scroll.saturating_add(1);
+                cx.redraw();
+            }
+            Key::Enter => {
+                if self.mode != ReconMode::Rtl433 {
+                    self.radar_view = !self.radar_view;
+                    cx.redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui) {
+        let t = *ui.theme();
+        let (x, w) = ui.column();
+
+        // Status / mode banner (15 px)
+        let r_top = ui.take(15);
+        t.f.small_bold.draw_elided(
+            ui.canvas(),
+            x,
+            r_top.y + 11,
+            &self.snap.status,
+            w,
+            if self.snap.running { t.c.accent } else { t.c.tone(Tone::Warning) },
+        );
+
+        if self.mode != ReconMode::Rtl433 && self.radar_view {
+            self.draw_radar(ui, x, w, 96);
+        } else {
+            // Scrollable table list (6 rows x 16 px = 96 px)
+            let area = ui.take(96);
+            ui.canvas().round_rect(Rect::new(x, area.y + 1, w, area.h - 2), 3, t.c.surface);
+            let mut ry = area.y + 13;
+            match self.mode {
+                ReconMode::Adsb1090 => {
+                    let max_s = self.snap.aircraft.len().saturating_sub(6);
+                    let start = self.scroll.min(max_s);
+                    for ac in self.snap.aircraft.iter().skip(start).take(6) {
+                        let name = if ac.callsign.is_empty() { &ac.icao } else { &ac.callsign };
+                        let alt = ac.alt_ft.map(|a| format!("{a}ft")).unwrap_or_else(|| "—".into());
+                        let spd = ac.speed_kt.map(|s| format!("{s:.0}kt")).unwrap_or_else(|| "—".into());
+                        let dk = ac.dist_km.map(|d| format!("{d:.0}km")).unwrap_or_else(|| "—".into());
+                        let line = format!("{:<7} {:>7} {:>5} {:>5} {}", name, alt, spd, dk, ac.country);
+                        t.f.small.draw_elided(ui.canvas(), x + 4, ry, &line, w - 8, t.c.fg);
+                        ry += 15;
+                    }
+                    if self.snap.aircraft.is_empty() {
+                        t.f.small.draw(ui.canvas(), x + 6, ry, "Waiting for 1090 MHz ADS-B frames…", t.c.muted);
+                    }
+                }
+                ReconMode::Ais162 => {
+                    let max_s = self.snap.vessels.len().saturating_sub(6);
+                    let start = self.scroll.min(max_s);
+                    for v in self.snap.vessels.iter().skip(start).take(6) {
+                        let name = if v.name.is_empty() { &v.mmsi } else { &v.name };
+                        let sog = v.sog_kt.map(|s| format!("{s:.1}kt")).unwrap_or_else(|| "—".into());
+                        let line = format!("{} {} {} {}", name, sog, v.destination, v.country);
+                        t.f.small.draw_elided(ui.canvas(), x + 4, ry, &line, w - 8, t.c.tone(Tone::Ok));
+                        ry += 15;
+                    }
+                    if self.snap.vessels.is_empty() {
+                        t.f.small.draw(ui.canvas(), x + 6, ry, "Listening AIS Ch87B/88B (162 MHz)…", t.c.muted);
+                    }
+                }
+                ReconMode::Rtl433 => {
+                    let max_s = self.snap.devices.len().saturating_sub(6);
+                    let start = self.scroll.min(max_s);
+                    for d in self.snap.devices.iter().skip(start).take(6) {
+                        let tag = if d.is_tpms { "TPMS" } else { "DEV" };
+                        let line = format!("[{tag}] {} · {} ({:.0}dB)", d.model, d.summary, d.rssi);
+                        let col = if d.is_tpms { t.c.tone(Tone::Warning) } else { t.c.fg };
+                        t.f.small.draw_elided(ui.canvas(), x + 4, ry, &line, w - 8, col);
+                        ry += 15;
+                    }
+                    if self.snap.devices.is_empty() {
+                        t.f.small.draw(ui.canvas(), x + 6, ry, "Listening rtl_433 (250+ protocols)…", t.c.muted);
+                    }
+                }
+            }
+        }
+
+        // Footer hint (14 px)
+        let foot = ui.take(14);
+        let hint = "5=Mode  6=Band/Rng  7=View  Esc=SDR";
+        t.f.small.draw_elided(ui.canvas(), x, foot.y + 10, hint, w, t.c.muted);
     }
 }
 
