@@ -1,0 +1,5 @@
+# Static musl binary, linked by the rust-lld that ships with rustup.
+# Tuned for the CM0 Cortex-A53 without crypto extensions (fp asimd crc32 only).
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "target-cpu=cortex-a53", "-C", "target-feature=-aes,-sha2"]

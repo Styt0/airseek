@@ -1,0 +1,5 @@
+/target/
+/capseek/
+*.deb
+*.tmp
+.DS_Store

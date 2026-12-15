@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AirSeek
+Comment=VHF Airband AM & Multi-Band SDR Scanner
+Exec=/usr/share/APPLaunch/bin/airseek
+Icon=share/images/airseek.png
+X-Gh0st-SDK=1
+X-Gh0st-Screen=any
+X-Gh0st-Permissions=
