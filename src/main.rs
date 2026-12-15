@@ -1097,7 +1097,7 @@ impl Page for AirSeekPage {
             let r4 = ui.take(14);
             let s_lbl = format_freq_mhz(band.start_hz);
             let e_lbl = format_freq_mhz(band.end_hz);
-            let c_lbl = "Ent=Tune · w=Back · t=Recon";
+            let c_lbl = "Ent=Tune w=Back";
             t.f.small.draw(ui.canvas(), x, r4.y + 10, &s_lbl, t.c.muted);
             let ew = t.f.small.measure(&e_lbl);
             t.f.small.draw(ui.canvas(), x + w - ew, r4.y + 10, &e_lbl, t.c.muted);

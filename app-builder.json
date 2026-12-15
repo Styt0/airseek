@@ -3,15 +3,16 @@
   "version": "0.4.0",
   "app_name": "AirSeek",
   "bin_name": "airseek",
-  "description": "All-band self-learning SDR scanner (AM/NFM/WFM) with Voice Detection, Zones, and fast FFT seek.",
+  "description": "All-band SDR scanner (AM/NFM/WFM) with FFT Spectrum + Waterfall + Baseline/Delta, CTCSS, and standalone ADS-B / AIS / rtl_433 Recon.",
   "store": {
-    "summary": "All-band SDR scanner with fast FFT seek, Voice filter & Zones",
-    "description": "AirSeek is a lightweight, native Gh0st OS SDK v1 SDR scanner for RTL-SDR dongles on the M5Stack Cardputer Zero.\n\nFeatures:\n- 9 bands: Airband AM (118-137 MHz), FM Broadcast WFM, 2m & 70cm Amateur NFM, Marine VHF, PMR446, UHF MilAir, CB 27 MHz, and Wide (24-1700 MHz).\n- Self-learning Monitor mode (Learn + Hop, Hop Only, Silent Map) that groups active frequencies into fast FFT hop windows.\n- Built-in Voice Activity Detection (VAD) filters out unmodulated birdies, chirps, and static hiss.\n- Persistent location Zones with automatic naming and extensible TSV frequency databases (~/.local/share/airseek/db/*.tsv).\n- Active-only lifecycle cleanly releases USB RTL-SDR and audio when paused to save battery.",
+    "summary": "All-band SDR scanner, FFT Waterfall, CTCSS & ADS-B/AIS/rtl_433 Recon",
+    "description": "AirSeek is a lightweight, native Gh0st OS SDK v1 SDR scanner & standalone Digital RF Recon suite for RTL-SDR dongles on the M5Stack Cardputer Zero.\n\nFeatures:\n- 9 bands: Airband AM (118-137 MHz), FM Broadcast WFM, 2m & 70cm Amateur NFM, Marine VHF, PMR446, UHF MilAir, CB 27 MHz, and Wide (24-1700 MHz).\n- Full-screen 96-bin FFT Spectrum Analyzer + Thermal Waterfall + Baseline/Delta Anomaly detector (w key).\n- Live EIA CTCSS sub-tone readout on NFM bands + Voice Activity Detection (VAD) & self-learning Monitor Zones.\n- Standalone Digital Recon (t key): ADS-B 1090 MHz circular Radar & aircraft list, dual-channel AIS 162 MHz Marine vessel tracker, and rtl_433/TPMS 250+ protocol Auto-ID.\n- Active-only lifecycle cleanly releases USB RTL-SDR and audio when paused to save battery.",
     "categories": ["Radio & Comms", "Hardware & IoT"],
     "screenshots": [
       "screenshots/main-rx.png",
-      "screenshots/active-channels.png",
-      "screenshots/zones.png"
+      "screenshots/spectrum-waterfall.png",
+      "screenshots/adsb-radar.png",
+      "screenshots/active-channels.png"
     ],
     "icon": "icon-store.png",
     "license": "MIT",
