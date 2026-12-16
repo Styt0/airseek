@@ -1,5 +1,7 @@
 /target/
 /capseek/
+/rfnfcseek/
+/pc_viewer/
 *.deb
 *.tmp
 .DS_Store
